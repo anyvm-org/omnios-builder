@@ -20,6 +20,7 @@ Usage: python3 build.py conf/<name>.conf
 
 import base64
 import concurrent.futures
+import gzip
 import hashlib
 import json
 import os
@@ -413,6 +414,8 @@ def qemu_bin_name():
     if a == "riscv64": return "qemu-system-riscv64"
     if a == "sparc64": return "qemu-system-sparc64"
     if a == "s390x": return "qemu-system-s390x"
+    # 32-bit PowerPC (NetBSD/macppc on the mac99 machine).
+    if a == "powerpc": return "qemu-system-ppc"
     # QEMU ships powerpc64 (big-endian) and powerpc64le (little-endian) under
     # the same binary; the -M pseries machine + -cpu pickselect the mode.
     if a in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
@@ -451,6 +454,37 @@ def qemu_version(qemu_bin):
             pass
         _qemu_versions[qemu_bin] = ver
     return _qemu_versions[qemu_bin]
+
+
+# NetBSD releases whose kernel overflows its FPU save area when the guest
+# sees Intel AMX state; see netbsd_amx_mask().
+NETBSD_AMX_XSAVE_RELEASES = ("8.0", "8.1", "8.2", "9.0", "9.1", "9.2", "9.3",
+                             "9.4", "10.0", "10.1")
+
+
+def netbsd_amx_mask(osname, release):
+    """Returns ",-amx-tile" to append to a KVM "-cpu host" string, or "".
+
+    Same rule as anyvm.py's netbsd_amx_mask(): NetBSD before 9.5 / 10.2
+    sizes its FPU save area from CPUID leaf 0xD ECX, which on an Intel AMX
+    host includes the 8 KB TILEDATA area; the save area overflows the PCB
+    and the kernel (installer included) panics while forking init. Fixed
+    upstream by "PR 57661: limit extended CPU state save to supported
+    features" (netbsd-9 pullup #1954, netbsd-10 #1118). "-amx-tile" drops
+    only the AMX state from the guest's leaf 0xD (61 of 62 first-try boots
+    on AMX GitHub runners, 0 of 8 without). The property exists since QEMU
+    7.0; older QEMU rejects it and never exposes AMX state anyway, so it is
+    skipped there and on an unknown version. Masking a feature the host
+    lacks is a no-op. The version is probed only for affected releases.
+    8.x sizes the area the same way (netbsd-8 identcpu.c reads leaf 0xD
+    ECX) and was never fixed; its confs are shelved, listed from the source.
+    """
+    if osname != "netbsd" or release not in NETBSD_AMX_XSAVE_RELEASES:
+        return ""
+    ver = qemu_version(resolve_qemu_bin())
+    if ver is None or ver < (7, 0):
+        return ""
+    return ",-amx-tile"
 
 
 def hvf_supported():
@@ -502,7 +536,7 @@ def qemu_accel():
             sys.exit(1)
         return forced
     a = env("VM_ARCH") or "x86_64"
-    if a in ("riscv64", "s390x", "loongarch64"):
+    if a in ("riscv64", "s390x", "loongarch64", "powerpc", "alpha"):
         return "tcg"
     if a == "aarch64":
         if HOST_ARCH in ("aarch64", "arm64"):
@@ -993,6 +1027,41 @@ def _aarch64_code_for_build(code_src):
 AARCH64_EFI_CANDIDATES = []
 
 
+def _fetch_kernel(link, what):
+    """Download a kernel a conf names by URL (gunzipped if it ends in .gz) once
+    per build, and return its local path. Used by guests whose firmware cannot
+    boot from the installed disk (alpha: no SRM).
+
+    The file is named after the release, the arch and the URL, so a local
+    build never boots a kernel that a build of another release, or of the
+    same conf before its URL changed, left in WORKDIR. It is written through
+    a .part file renamed into place, so a download or gunzip cut short
+    leaves nothing that the exists() check would reuse, and an empty result
+    stops the build instead of booting nothing."""
+    if not link:
+        log("FATAL: VM_ARCH=%s needs a %s kernel URL in the conf"
+            % (env("VM_ARCH"), what))
+        sys.exit(1)
+    out = wf("%s-%s-%s-kernel-%s-%s" % (
+        env("VM_OS_NAME"), env("VM_RELEASE"), env("VM_ARCH"), what,
+        hashlib.sha256(link.encode("utf-8")).hexdigest()[:12]))
+    if not os.path.exists(out):
+        part = out + ".part"
+        if link.endswith(".gz"):
+            download(link, part + ".gz")   # exits the build on failure
+            with gzip.open(part + ".gz", "rb") as fi, open(part, "wb") as fo:
+                shutil.copyfileobj(fi, fo)
+            os.remove(part + ".gz")
+        else:
+            download(link, part)
+        if os.path.getsize(part) == 0:
+            os.remove(part)
+            log("FATAL: the %s kernel from %s is empty" % (what, link))
+            sys.exit(1)
+        os.replace(part, out)
+    return out
+
+
 def build_qemu_args(media_kind=None, media_path=None):
     """Build the full QEMU argv. media_kind is None / 'cdrom' / 'disk'."""
     osname = env("VM_OS_NAME")
@@ -1047,7 +1116,7 @@ def build_qemu_args(media_kind=None, media_path=None):
     # LiberNT is a ReactOS fork with the same HAL lineage, and every boot
     # verified for it (TCG, WHPX) ran without driftfix -- keep it that way.
     rtc_opts = ("base=%s,clock=host" % rtc_base
-                if osname in ("reactos", "libernt", "riscos")
+                if osname in ("reactos", "libernt", "riscos") or arch == "alpha"
                 else "base=%s,clock=host,driftfix=slew" % rtc_base)
     # VM_MEMORY honours per-conf overrides; the default 6144 covers the
     # bulk of guests. RISC-V virt machines place the FDT blob near the top
@@ -1091,7 +1160,7 @@ def build_qemu_args(media_kind=None, media_path=None):
     # New Hardware Wizard, and every boot verified for it ran without the
     # device, so it is skipped there too.
     if (osname not in ("solaris", "reactos", "libernt")
-            and arch not in ("sparc64", "s390x", "armv7")):
+            and arch not in ("sparc64", "s390x", "armv7", "powerpc", "alpha")):
         a += ["-object", "rng-builtin,id=rng0",
               "-device", "virtio-rng-pci,rng=rng0,max-bytes=1024,period=1000"]
 
@@ -1373,11 +1442,14 @@ def build_qemu_args(media_kind=None, media_path=None):
         # bare-metal and won't boot a stock distro install ISO.
         #
         # Wired-up guests on this machine:
-        #  * FreeBSD/powerpc64 -- BIG-ENDIAN (ELFv1). Its little-endian
-        #    port (powerpc64le, ELFv2) is NOT buildable: that kernel takes
-        #    an early Program Exception under QEMU TCG (illegal instruction
-        #    at the VSX-unavailable vector) on every -cpu power8/9/10/max
-        #    with QEMU 8.2.2 -- it would only boot on real POWER + KVM.
+        #  * FreeBSD/powerpc64 -- BIG-ENDIAN (ELFv1).
+        #  * FreeBSD/powerpc64le (VM_ARCH=ppc64le) -- LITTLE-ENDIAN (ELFv2),
+        #    14.5 and 15.1 only. SLOF before qemu-slof-20260627 (bundled
+        #    from QEMU 11.1.0) loops one program header too far and
+        #    byte-swaps the first 32 bytes of the LE loader's text, which
+        #    then dies with a Program Exception. The loader is padded
+        #    against it from 14.5 and 15.1 on (freebsd-src 424089a0fc);
+        #    earlier releases and 15.0 do not boot on the runner's QEMU.
         #  * Ubuntu ppc64el (VM_ARCH=ppc64le) -- the Linux pseries kernel
         #    has no such problem; the cloud image boots via SLOF -> grub
         #    (PReP partition) -> kernel with console on the spapr-vty
@@ -1459,6 +1531,73 @@ def build_qemu_args(media_kind=None, media_path=None):
                 "(%s); this guest installs offline, not from media" % media_kind)
             sys.exit(1)
 
+    elif arch == "powerpc":
+        # NetBSD/macppc on QEMU mac99 (G4 + OpenBIOS), TCG only.
+        #
+        #   * graphics=off puts OpenBIOS and the kernel console on the serial
+        #     port (ttya). With a framebuffer present, the 9.4 GENERIC kernel
+        #     stopped after "interpret font-adr failed" and never reached the
+        #     root prompt.
+        #   * Memory: above 256 MB the kernel takes a DSI inside OpenBIOS early
+        #     in boot (11.1 and 10.2 install kernels: 128/256 boot, 512/1024
+        #     panic), so the conf pins VM_MEMORY=256. mac99 has one CPU.
+        #   * NIC: the mac99 default is sungem, and NetBSD's gem fails with
+        #     "gem0: cannot reset receiver"; the conf sets VM_NIC=rtl8139,
+        #     re(4) in GENERIC.
+        #   * Boot: OpenBIOS cannot read FFS. The install boots ofwboot.xcf
+        #     from the CD; the installed disk carries a small ISO9660 boot
+        #     partition holding the kernel (added by the builder's
+        #     afterInstall hook), which OpenBIOS loads directly. Booting from
+        #     hd:3 gives the kernel a disk bootpath, so it finds root on wd0a
+        #     by itself.
+        #   * qemu_boot_hack: the kernel reads it from /options and then skips
+        #     canonicalising the bootpath through OpenBIOS. The 11.1 INSTALL
+        #     kernel needs that: without it, it takes a DSI inside OpenBIOS
+        #     right after attaching openpic. The installed GENERIC must not
+        #     have it, or it cannot match the bootpath and asks for root.
+        a += ["-machine", "mac99,graphics=off"]
+        a += ["-device", "%s,netdev=net0" % nic]
+        a += ["-drive", "file=%s,format=qcow2,if=ide,index=0" % qcow]
+        if media_kind == "cdrom":
+            a += ["-drive", "file=%s,format=raw,if=ide,index=2,media=cdrom" % media_path]
+            a += ["-prom-env", "boot-device=cd:,\\ofwboot.xcf",
+                  "-prom-env", "boot-file=netbsd",
+                  "-prom-env", "qemu_boot_hack=y"]
+        else:
+            a += ["-prom-env", "boot-device=hd:3,\\NETBSD."]
+
+    elif arch == "alpha":
+        # NetBSD/alpha on QEMU clipper (21264, built-in PALcode), TCG only.
+        # There is no SRM console to boot from disk, so every boot loads the
+        # kernel directly: the install kernel (VM_INSTALL_KERNEL_LINK) with
+        # the CD attached, and afterwards GENERIC (VM_KERNEL_LINK) with
+        # VM_KERNEL_APPEND naming the root. graphics=off tells the PALcode
+        # (the HWRPB console type) to put the console on the serial port.
+        # The VGA adapter stays: with -vga none the kernel takes a machine
+        # check while probing the ISA bus, right after attaching com0.
+        a += ["-machine", "clipper,graphics=off"]
+        a += ["-device", "%s,netdev=net0" % nic]
+        a += ["-drive", "file=%s,format=qcow2,if=ide,index=0" % qcow]
+        if media_kind == "cdrom":
+            # Primary slave: the clipper's CMD646 has its secondary channel
+            # disabled ("secondary channel ignored"), so a CD at index=2
+            # never attaches and sysinst finds no install medium.
+            a += ["-drive", "file=%s,format=raw,if=ide,index=1,media=cdrom" % media_path]
+            a += ["-kernel", _fetch_kernel(env("VM_INSTALL_KERNEL_LINK"), "install")]
+            if env("VM_INSTALL_KERNEL_APPEND"):
+                a += ["-append", env("VM_INSTALL_KERNEL_APPEND")]
+        else:
+            # The kernel cannot find its root on its own here: without
+            # VM_KERNEL_APPEND it would boot with -append "" and ask for one,
+            # and the profile would ship an empty kernel_append to anyvm
+            # (which refuses a blank one too).
+            if not env("VM_KERNEL_APPEND").strip():
+                log("FATAL: VM_ARCH=alpha needs VM_KERNEL_APPEND "
+                    "(the root device, e.g. root=/dev/wd0a)")
+                sys.exit(1)
+            a += ["-kernel", _fetch_kernel(env("VM_KERNEL_LINK"), "run"),
+                  "-append", env("VM_KERNEL_APPEND")]
+
     else:
         # x86_64 (and any other PC-class arch).
         pc_mopts = "pc,accel=%s,hpet=off,smm=off,graphics=on,vmport=off,usb=on" % accel
@@ -1512,6 +1651,9 @@ def build_qemu_args(media_kind=None, media_path=None):
                             ",-avx512-bf16,-avx512-fp16,-avx512-vp2intersect")
                     log("Nested AMD KVM detected: dropping the AVX512 family "
                         "from -cpu host")
+                # Pre-9.5/10.2 NetBSD panics on AMX hosts; see
+                # netbsd_amx_mask(). A VM_CPU_MODEL pin overrides.
+                cpu += netbsd_amx_mask(osname, env("VM_RELEASE"))
         elif accel == "hvf":
             cpu = "host,+rdrand,+rdseed"
         else:
@@ -1669,6 +1811,10 @@ def _profile_machine():
         return "s390-ccw-virtio", ""
     if arch == "sparc64":
         return "sun4u", ("usb=off" if osname == "openbsd" else "")
+    if arch == "powerpc":
+        return "mac99", "graphics=off"
+    if arch == "alpha":
+        return "clipper", "graphics=off"
     if arch in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
         return "pseries", ("usb=off,cap-cfpc=broken,cap-sbbc=broken,"
                            "cap-ibs=broken,cap-ccf-assist=off")
@@ -1731,7 +1877,7 @@ def _profile_rng():
         # (virtio-rng-device). Verified attaching as viornd0 on netbsd 11.0.
         return "mmio"
     if (env("VM_OS_NAME") in ("solaris", "reactos", "libernt")
-            or arch in ("sparc64", "armv7")):
+            or arch in ("sparc64", "armv7", "powerpc", "alpha")):
         # armv7 is raspi2b, which has no PCI bus at all -- QEMU aborts at
         # launch rather than merely leaving the device unclaimed.
         return "none"
@@ -1833,10 +1979,14 @@ def build_guest_profile():
     # disk bus. build_qemu_args()'s sparc64 (sun4u) branch hardwires the disk
     # to IDE (wd0) and never consults disk_if(), whose generic default would
     # say virtio -- record the real bus here.
-    dif = "ide" if arch == "sparc64" else disk_if()
+    dif = "ide" if arch in ("sparc64", "powerpc", "alpha") else disk_if()
     # Effective VGA device, normalized the way build_qemu_args() emits it.
     if arch == "sparc64":
         vga = "none"
+    elif arch == "powerpc":
+        vga = None             # mac99,graphics=off: no framebuffer
+    elif arch == "alpha":
+        vga = "cirrus"         # clipper's own adapter, unused (graphics=off)
     elif arch in ("riscv64", "loongarch64", "s390x", "powerpc64",
                   "powerpc64le", "ppc64", "ppc64le"):
         vga = None             # console-only arches add no video device
@@ -1853,6 +2003,18 @@ def build_guest_profile():
     cpu_cap = None
     if arch == "sparc64":
         mem_cap = 1024 if osname == "openbsd" else 2048
+        cpu_cap = 1
+    if arch == "powerpc":
+        # mac99 has one CPU, and the macppc kernel panics inside OpenBIOS
+        # with more than 256 MB (see build_qemu_args()).
+        mem_cap = 256
+        cpu_cap = 1
+    if arch == "alpha":
+        # One CPU. clipper takes up to 4 and NetBSD/alpha 11.1 GENERIC brings
+        # all 4 online under TCG, but with more than one sshd now and then
+        # rejects its own config at boot ("/etc/ssh/sshd_config line 32:
+        # invalid time value", for LoginGraceTime 600) and the boot never
+        # reaches ssh: 2 of about 20 boots with -smp 4, 0 of 12 with -smp 1.
         cpu_cap = 1
     if osname == "hurd":
         # Stock gnumach is uniprocessor (SMP is an experimental add-on
@@ -1899,6 +2061,22 @@ def build_guest_profile():
         "mem_cap_mb": mem_cap,
         "cpu_cap": cpu_cap,
     }
+    if arch == "powerpc":
+        # Where OpenBIOS finds the kernel: the boot partition the builder's
+        # afterInstall hook added to the disk (see build_qemu_args()).
+        profile["prom_env"] = ["boot-device=hd:3,\\NETBSD."]
+        if env("VM_BIOS"):
+            # The OpenBIOS the conf builds on (QEMU < 11.1 bundles one that
+            # cannot match the boot disk to the bootpath); netbsd-builder
+            # publishes it beside the image under this name.
+            profile["bios_asset"] = os.path.basename(env("VM_BIOS"))
+    if arch == "alpha":
+        # No SRM console to boot the disk from, so the kernel is a separate
+        # release asset, as for microvm.
+        suffix = "-" + arch
+        profile["kernel_asset"] = "%s-%s%s-kernel" % (
+            osname, env("VM_RELEASE"), suffix)
+        profile["kernel_append"] = env("VM_KERNEL_APPEND")
     if env("VM_MICROVM"):
         # microvm boots by direct kernel load (-kernel), not a bootloader.
         # The kernel is a SEPARATE release asset published by this builder's
@@ -2484,6 +2662,14 @@ def setup(install_ocr=None):
             # qemu-system-sparc package; no separate firmware package needed.
             _run_quiet(apt_cmd + ["install", "-y", "-q", "--no-install-recommends",
                         "qemu-system-sparc"], env=apt_env)
+        if env("VM_ARCH") == "powerpc":
+            # qemu-system-ppc (mac99 + OpenBIOS) is in the same package.
+            _run_quiet(apt_cmd + ["install", "-y", "-q", "--no-install-recommends",
+                        "qemu-system-ppc"], env=apt_env)
+        if env("VM_ARCH") == "alpha":
+            # qemu-system-alpha (clipper, built-in PALcode) is in qemu-system-misc.
+            _run_quiet(apt_cmd + ["install", "-y", "-q", "--no-install-recommends",
+                        "qemu-system-misc"], env=apt_env)
         if env("VM_ARCH") in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
             # qemu-system-ppc64 (pseries machine) ships in the qemu-system-ppc
             # package; its SLOF firmware (/usr/share/qemu/slof.bin) is bundled
@@ -4621,6 +4807,10 @@ def main(argv):
                     log("destroyVM error")
         _wait_vm_down(what="install", poll=20)
         closeConsole()
+        # The installed disk, before its first boot. NetBSD/macppc adds the
+        # boot partition its firmware loads the kernel from here, since
+        # OpenBIOS cannot read the FFS root the installer wrote.
+        run_hook("afterInstall")
         # No CDROM detach needed: the next startVM relaunches QEMU without any
         # install media, so the installed system boots from the disk directly.
     elif env("VM_VHD_LINK"):
