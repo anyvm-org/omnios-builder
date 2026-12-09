@@ -4884,7 +4884,15 @@ def main(argv):
         if restart_and_wait() != 0:
             log("post-build reboot never reached the login prompt; aborting")
             return 1
-        if not _wait_ssh():
+        # Same one-reboot retry as the pre-hook wait above. This is the first
+        # boot with the hook's changes, and netbsd x86 sometimes comes up here
+        # with no DHCP lease at all: rc finishes in ~5 s with no dhcpcd output,
+        # ntpdate cannot resolve, and every ssh probe times out (netbsd-builder
+        # runs 47806935073 and 47976165543, 10.1 and 10.2 on Intel and AMD).
+        # Without a restart_cb that single bad boot failed the whole job, and
+        # each of those jobs passed when rerun.yml rebuilt it from scratch;
+        # rebooting the same disk once is the cheaper retry.
+        if not _wait_ssh(restart_cb=_restart):
             log("ssh is failed."); return 1
 
     output = "%s-%s" % (osname, env("VM_RELEASE"))
