@@ -1576,12 +1576,33 @@ def build_qemu_args(media_kind=None, media_path=None):
         # The VGA adapter stays: with -vga none the kernel takes a machine
         # check while probing the ISA bus, right after attaching com0.
         a += ["-machine", "clipper,graphics=off"]
+        # The disk goes on a SCSI adapter (mpt(4), sd0) and not on the
+        # clipper's own CMD646 IDE. NetBSD's cmdide(4) keeps the controller
+        # claimed until a command's xfer is freed; a transfer queued while a
+        # FLUSH CACHE runs is refused the controller when the flush ends, and
+        # nothing starts it afterwards. All I/O on wd0 then stops for good,
+        # with no timeout. sysinst sends one such flush once the sets are
+        # extracted, and the installed system does on every cache sync, so
+        # both the build and the image hung at random (the build before
+        # "Changing local password", about one build in four).
+        # mptsas1068 because the install kernel has to see the disk: INSTALL
+        # and GENERIC carry siop and mpt but no virtio, NVMe or AHCI.
+        # lsi53c810 (siop) installs and boots too; lsi53c895a ends in "scsi
+        # bus reset" and am53c974 (pcscp) reports a zero-sized disk.
+        # The controller is added before the NIC because anyvm.py attaches
+        # the disk before its clipper branch adds the NIC, and QEMU assigns
+        # PCI slots in -device order: built this way, the image runs on the
+        # same slots it was installed on.
+        a += ["-device", "mptsas1068,id=scsi0",
+              "-drive", "file=%s,format=qcow2,if=none,id=disk0" % qcow,
+              "-device", "scsi-hd,drive=disk0,bus=scsi0.0"]
         a += ["-device", "%s,netdev=net0" % nic]
-        a += ["-drive", "file=%s,format=qcow2,if=ide,index=0" % qcow]
         if media_kind == "cdrom":
-            # Primary slave: the clipper's CMD646 has its secondary channel
-            # disabled ("secondary channel ignored"), so a CD at index=2
-            # never attaches and sysinst finds no install medium.
+            # The CD stays on the CMD646: ATAPI commands free their xfer
+            # before the queue is restarted and do not hit the problem above.
+            # Primary slave, where it has always been tested; the secondary
+            # channel is disabled ("secondary channel ignored"), so a CD at
+            # index=2 never attaches and sysinst finds no install medium.
             a += ["-drive", "file=%s,format=raw,if=ide,index=1,media=cdrom" % media_path]
             a += ["-kernel", _fetch_kernel(env("VM_INSTALL_KERNEL_LINK"), "install")]
             if env("VM_INSTALL_KERNEL_APPEND"):
@@ -1593,7 +1614,7 @@ def build_qemu_args(media_kind=None, media_path=None):
             # (which refuses a blank one too).
             if not env("VM_KERNEL_APPEND").strip():
                 log("FATAL: VM_ARCH=alpha needs VM_KERNEL_APPEND "
-                    "(the root device, e.g. root=/dev/wd0a)")
+                    "(the root device, e.g. root=/dev/sd0a)")
                 sys.exit(1)
             a += ["-kernel", _fetch_kernel(env("VM_KERNEL_LINK"), "run"),
                   "-append", env("VM_KERNEL_APPEND")]
@@ -1979,7 +2000,9 @@ def build_guest_profile():
     # disk bus. build_qemu_args()'s sparc64 (sun4u) branch hardwires the disk
     # to IDE (wd0) and never consults disk_if(), whose generic default would
     # say virtio -- record the real bus here.
-    dif = "ide" if arch in ("sparc64", "powerpc", "alpha") else disk_if()
+    dif = "ide" if arch in ("sparc64", "powerpc") else disk_if()
+    if arch == "alpha":
+        dif = "scsi"           # mptsas1068 + scsi-hd, see build_qemu_args()
     # Effective VGA device, normalized the way build_qemu_args() emits it.
     if arch == "sparc64":
         vga = "none"
