@@ -28,17 +28,6 @@ automount -v
 svcadm restart autofs
 
 
-rm -f /etc/resolv.conf
-echo "nameserver 8.8.8.8" >> /etc/resolv.conf
-echo "nameserver 1.1.1.1" >> /etc/resolv.conf
-echo "nameserver 9.9.9.9" >> /etc/resolv.conf
-
-
-sed -i 's/^PARAM_REQUEST_LIST=\(.*\),6\(,.*\)$/PARAM_REQUEST_LIST=\1\2/; s/^PARAM_REQUEST_LIST=6,\(.*\)$/PARAM_REQUEST_LIST=\1/; s/^PARAM_REQUEST_LIST=\(.*\),6$/PARAM_REQUEST_LIST=\1/' /etc/default/dhcpagent
-
-sed -i 's/^PARAM_IGNORE_LIST=$/PARAM_IGNORE_LIST=6/' /etc/default/dhcpagent
-
-
 # anyvm: bring up networking independent of the NIC's PCI path / illumos
 # instance number. The image is built on one VM (the NIC lands at one PCI slot
 # -> e1000g0, pinned by device path in /etc/path_to_inst) but anyvm.py runs it
@@ -69,7 +58,12 @@ done
 [ -z "$nic" ] && exit 0
 
 ipadm show-if "$nic" >/dev/null 2>&1 || ipadm create-if "$nic"
-ipadm show-addr "$nic/v4" >/dev/null 2>&1 || ipadm create-addr -T dhcp "$nic/v4"
+if ! ipadm show-addr "$nic/v4" >/dev/null 2>&1; then
+    ipadm create-addr -T dhcp "$nic/v4"
+    # network/service writes the DNS servers of the lease to resolv.conf, but it
+    # ran before this address existed.
+    svcadm restart network/service
+fi
 exit 0
 ANYVMNET
 chmod 755 /etc/rc2.d/S99anyvmnet
