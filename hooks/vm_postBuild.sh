@@ -58,7 +58,9 @@ done
 [ -z "$nic" ] && exit 0
 
 ipadm show-if "$nic" >/dev/null 2>&1 || ipadm create-if "$nic"
-ipadm show-addr "$nic/v4" >/dev/null 2>&1 || ipadm create-addr -T dhcp "$nic/v4"
+# "dhcp" is the name the installer uses. Under another name the NIC gets a second
+# DHCP address, and when that one takes the lease there is no default route.
+ipadm show-addr "$nic/dhcp" >/dev/null 2>&1 || ipadm create-addr -T dhcp "$nic/dhcp"
 # network/service writes the DNS servers of the lease to resolv.conf, but it has
 # run already: on the first boot before this address existed, on later ones maybe
 # before the lease was there.

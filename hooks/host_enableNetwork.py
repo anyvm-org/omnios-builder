@@ -24,11 +24,13 @@ string("ipadm create-if e1000g0")
 enter()
 time.sleep(2)
 
-string("ipadm create-addr -T dhcp e1000g0/v4")
+# Same name as the installer's own address: if that one exists, this fails and
+# changes nothing. Two DHCP addresses can leave the guest without a default route.
+string("ipadm create-addr -T dhcp e1000g0/dhcp")
 enter()
 time.sleep(15)  # let dhcpagent grab a lease before we try nc
 
 # Cosmetic: print the new IP so the build log shows the lease succeeded.
-string("ipadm show-addr e1000g0/v4")
+string("ipadm show-addr e1000g0/dhcp")
 enter()
 time.sleep(2)
