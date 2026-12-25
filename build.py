@@ -4140,9 +4140,8 @@ EXTRA_SCRIPT_MAX_SECONDS = 2700
 def _ssh_ready_check(timeout=None):
     """Probe `ssh $VM_OS_NAME exit` with `-v` so the caller can inspect why
     the connection failed (auth refused, no route, perm denied, banner
-    timeout). Returns (success, stderr_text). stderr_text is empty on success
-    and on TimeoutExpired (the verbose dump up to the kill point isn't useful
-    when ssh hung mid-handshake).
+    timeout). Returns (success, stderr_text). stderr_text is empty on success;
+    after a timeout it ends where ssh got stuck.
 
     Default 10 s -- short enough that retry polling stays snappy, long enough
     to cover SSH banner + key exchange + auth on slow guests (illumos sshd
@@ -4168,14 +4167,18 @@ def _ssh_ready_check(timeout=None):
            "-o", "UserKnownHostsFile=/dev/null",
            "-o", "ConnectTimeout=%d" % max(1, int(timeout)),
            osname, "exit"]
-    try:
-        r = subprocess.run(cmd, stdout=DEVNULL, stderr=subprocess.PIPE,
-                           timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return False, ""
-    ok = (r.returncode == 0)
-    err = "" if ok else (r.stderr or b"").decode("utf-8", "replace")
-    return ok, err
+    with subprocess.Popen(cmd, stdout=DEVNULL, stderr=subprocess.PIPE) as p:
+        try:
+            err = p.communicate(timeout=timeout)[1]
+        except subprocess.TimeoutExpired:
+            # Judge by ssh's own exit status, not by the clock: paddle holds
+            # the GIL while startWeb's thread reads a screen (5 s and more on
+            # a slow runner), so the deadline can pass here after ssh logged
+            # in and exited. kill() leaves an exited process alone.
+            p.kill()
+            err = p.communicate()[1]
+        ok = (p.returncode == 0)
+    return ok, "" if ok else err.decode("utf-8", "replace")
 
 
 def _ssh_verbose_summary(stderr_text, head=20, tail=10):
@@ -5188,6 +5191,11 @@ def main(argv):
             log("last ssh probe: %s" % (_ssh_verbose_summary(verr)
                                         or "no answer within the probe "
                                            "timeout"))
+            if isRunning() == 0:
+                try:
+                    run_hook("verifyTimeout")
+                except Exception as e:
+                    log("verifyTimeout hook failed: %s" % e)
             destroyVM()
         if not verify_ready:
             log("verification VM never became ssh-reachable; aborting")
