@@ -58,12 +58,16 @@ done
 [ -z "$nic" ] && exit 0
 
 ipadm show-if "$nic" >/dev/null 2>&1 || ipadm create-if "$nic"
-if ! ipadm show-addr "$nic/v4" >/dev/null 2>&1; then
-    ipadm create-addr -T dhcp "$nic/v4"
-    # network/service writes the DNS servers of the lease to resolv.conf, but it
-    # ran before this address existed.
-    svcadm restart network/service
-fi
+ipadm show-addr "$nic/v4" >/dev/null 2>&1 || ipadm create-addr -T dhcp "$nic/v4"
+# network/service writes the DNS servers of the lease to resolv.conf, but it has
+# run already: on the first boot before this address existed, on later ones maybe
+# before the lease was there.
+i=0
+until dhcpinfo -i "$nic" DNSserv >/dev/null 2>&1 || [ "$i" -ge 30 ]; do
+    i=`expr $i + 1`
+    sleep 1
+done
+svcadm restart network/service
 exit 0
 ANYVMNET
 chmod 755 /etc/rc2.d/S99anyvmnet
