@@ -4707,6 +4707,51 @@ def _send_env_check():
     return False
 
 
+# OpenSSH 9.8 and later refuses every login from an address for a while once
+# enough of its connections ended without one (PerSourcePenalties, on by
+# default). The guest sees all of the host's traffic from one slirp address, so
+# port probes and logins that were cut off lock out the user's own ssh.
+# Goes to the top of the file: at the end it could land inside a Match block,
+# where sshd does not take it. A line with values further down (crash:90) turns
+# the penalties on again; the script then fails, and so does the build.
+SSHD_PENALTIES_OFF = rb"""
+PATH=$PATH:/usr/sbin:/usr/local/sbin:/usr/pkg/sbin:/usr/lib/ssh
+for cfg in /etc/ssh/sshd_config /boot/system/settings/ssh/sshd_config; do
+	[ -f "$cfg" ] && break
+done
+sshd=`command -v sshd` && [ -f "$cfg" ] || { echo "no OpenSSH server here"; exit 0; }
+"$sshd" -t || { echo "sshd -t rejects the config as it is"; exit 1; }
+if ! err=`"$sshd" -t -o PerSourcePenalties=no 2>&1`; then
+	echo "$err"
+	case $err in *"Bad configuration option"*) exit 0 ;; esac
+	exit 1
+fi
+off() { "$sshd" -T 2>/dev/null | grep -i '^persourcepenalties no$'; }
+off && exit 0
+old=`cat "$cfg"` || exit 1
+printf '%s\n' 'PerSourcePenalties no' "$old" >"$cfg" && off && exit 0
+printf '%s\n' "$old" >"$cfg"
+echo "sshd still has its penalties on"
+exit 1
+"""
+
+
+def _disable_sshd_penalties(osname):
+    """Turn PerSourcePenalties off in the guest's sshd_config, for the sshd of
+    the next boot. False when the guest has the option and it did not work, or
+    when the guest does not answer."""
+    for attempt in (1, 2, 3):
+        if attempt > 1:
+            time.sleep(20)  # longer than the penalties last, should they be why
+        r = _ssh_run(["ssh", "-o", "LogLevel=ERROR", osname, "sh"], input=SSHD_PENALTIES_OFF,
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        log("sshd penalties: rc=%d %s" % (
+            r.returncode, r.stdout.decode("utf-8", "replace").strip()))
+        if r.returncode not in (124, 255):  # these two: no answer from the guest
+            return r.returncode == 0
+    return False
+
+
 def _run_extra_script(path, osname):
     """Pipe VM_EXTRA_SCRIPT into the guest's sh and return its exit status:
     124 when it ran past EXTRA_SCRIPT_MAX_SECONDS (conf override
@@ -5040,6 +5085,10 @@ def main(argv):
     # ssh is still up here. Best-effort by design: run_hook ignores the
     # guest rc, so a failed cleanup never sinks an otherwise-good build.
     run_hook("finalize")
+
+    if not telnet_transport and not _disable_sshd_penalties(osname):
+        log("could not turn off the penalties of the guest's sshd; aborting")
+        return 1
 
     # Show authorized_keys and assert it ends with a trailing newline -- here,
     # on the live build VM, BEFORE shutdown/export, so it runs for EVERY image.
