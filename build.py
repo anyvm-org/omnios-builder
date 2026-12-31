@@ -3462,14 +3462,19 @@ def _export_disk(src, out):
     GitHub's release-asset size cap; single-chunk case renames .zst.0 ->
     .zst so consumers just `zstd -d` the one file. bash + pipefail so a
     zstd failure mid-pipe aborts (a bare pipe would report only split's
-    exit and silently ship a truncated .zst)."""
+    exit and silently ship a truncated .zst).
+    -19 --long=27: packed once, downloaded on every run; it unpacks about as
+    fast as the default level. 27 (128 MB) is the largest window a plain
+    `zstd -d`, which is what anyvm.py runs, accepts. -T0 alone counts the
+    physical cores, half of the CPUs of a hosted runner."""
     log(src)
     must_run(["qemu-img", "convert", "-O", "qcow2", "-S", "4k",
               "-o", "preallocation=off", src, out], "qemu-img convert (export)")
     try: os.remove(src)
     except OSError: pass
     os.rename(out, src)
-    must_run(["bash", "-c", "set -o pipefail; zstd -c %s | split -b 2000M -d -a 1 - %s"
+    must_run(["bash", "-c", "set -o pipefail; "
+              "zstd -19 --long=27 -T0 --auto-threads=logical -c %s | split -b 2000M -d -a 1 - %s"
               % (shlex.quote(src), shlex.quote(out + ".zst."))], "zstd compress")
     run(["ls", "-lah"])
     try: os.rename(out + ".zst.0", out + ".zst")
