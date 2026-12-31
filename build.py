@@ -1774,6 +1774,12 @@ def build_qemu_args(media_kind=None, media_path=None):
     if media_kind == "cdrom" and env("VM_QEMU_NO_REBOOT"):
         a += ["-no-reboot"]
 
+    # VM_QEMU_INSTALL_ARGS: extra QEMU arguments for that same launch only,
+    # e.g. the SMBIOS SKU that makes the NextBSD live ISO's loader count
+    # down. The later boots, and so the exported .qemu recipe, never see them.
+    if media_kind == "cdrom" and env("VM_QEMU_INSTALL_ARGS"):
+        a += shlex.split(env("VM_QEMU_INSTALL_ARGS"))
+
     # VNC display number = port - 5900 (display :N <-> TCP 5900+N).
     a += ["-display", "vnc=127.0.0.1:%d" % (vncport - 5900)]
     if not console and arch != "aarch64":
@@ -4720,7 +4726,11 @@ for cfg in /etc/ssh/sshd_config /boot/system/settings/ssh/sshd_config; do
 	[ -f "$cfg" ] && break
 done
 sshd=`command -v sshd` && [ -f "$cfg" ] || { echo "no OpenSSH server here"; exit 0; }
-"$sshd" -t || { echo "sshd -t rejects the config as it is"; exit 1; }
+"$sshd" -t || {
+	command -v dropbear >/dev/null && { echo "dropbear answers here, not OpenSSH"; exit 0; }
+	echo "sshd -t rejects the config as it is"
+	exit 1
+}
 if ! err=`"$sshd" -t -o PerSourcePenalties=no 2>&1`; then
 	echo "$err"
 	case $err in *"Bad configuration option"*) exit 0 ;; esac
