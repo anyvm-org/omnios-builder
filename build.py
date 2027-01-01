@@ -5107,8 +5107,8 @@ def main(argv):
 
     # Show authorized_keys and assert it ends with a trailing newline -- here,
     # on the live build VM, BEFORE shutdown/export, so it runs for EVERY image.
-    # The post-export verification boot below is gated on VM_RSYNC_PKG /
-    # VM_SSHFS_PKG (skipped for base-only images such as riscv64 / powerpc64),
+    # The post-export verification boot below is only for images with rsync or
+    # sshfs (skipped for base-only images such as riscv64 / powerpc64),
     # so a check placed there never runs for them; this spot is ungated. The
     # build VM's disk IS the qcow2 about to be exported, so this is the shipped
     # content. Best-effort on ssh: if the VM answers, print authorized_keys and
@@ -5197,7 +5197,9 @@ def main(argv):
     log("contents after export:"); sh("ls -lah")
 
     log("Checking the packages: %s %s" % (env("VM_RSYNC_PKG"), env("VM_SSHFS_PKG")))
-    if not (env("VM_RSYNC_PKG") or env("VM_SSHFS_PKG")):
+    # Solaris has rsync in its base system, so its confs name no package.
+    has_rsync = env("VM_RSYNC_PKG") or "rsync" in env("VM_SYNC_METHODS").split(",")
+    if not (has_rsync or env("VM_SSHFS_PKG")):
         log("skip")
     else:
         addSSHAuthorizedKeys("%s-id_rsa.pub" % output)
@@ -5290,10 +5292,10 @@ def main(argv):
         # cannot serve a sync.
         #
         # VM_RSYNC_PKG is deliberately set-but-empty on images that have no
-        # rsync at all (netbsd 11.0 sparc64, the freebsd powerpc64/12.4 line,
-        # openindiana); those still enter this block via VM_SSHFS_PKG, so
+        # rsync at all (netbsd 11.0 sparc64, the freebsd powerpc64/12.4
+        # line); those can still enter this block via VM_SSHFS_PKG, so
         # re-check it here rather than relying on the gate above.
-        if env("VM_RSYNC_PKG"):
+        if has_rsync:
             rv = _ssh_run(["ssh", osname, "rsync --version"],
                           capture_output=True)
             rout = (rv.stdout or b"").decode("utf-8", "replace").strip()
@@ -5304,7 +5306,7 @@ def main(argv):
                     % (env("VM_RSYNC_PKG"), rv.returncode))
                 log("  stdout: %s" % (rout or "(empty)"))
                 log("  stderr: %s" % (rerr or "(empty)"))
-                log("  The package installed but the binary does not execute."
+                log("  The conf names rsync but the binary does not execute."
                     " A corrupt shared library reads as 'Shared object has no"
                     " run-time symbol table'; a missing one names the file;"
                     " a PATH problem reads as 'command not found'. Do not"
