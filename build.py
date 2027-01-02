@@ -4751,17 +4751,41 @@ exit 1
 """
 
 
+# dhcpcd keeps its lease across boots. Within a day of the build (slirp's lease
+# time) it would first ask for the build VM's address again, which the user's
+# network refuses, and lose 5 s (alpine) to 10 s (netbsd) of the boot.
+DHCPCD_LEASES_GONE = rb"""
+for lease in /var/db/dhcpcd/*.lease /var/lib/dhcpcd/*.lease; do
+	[ -f "$lease" ] || continue
+	echo "$lease"
+	rm "$lease" || exit 1
+done
+"""
+
+
 def _disable_sshd_penalties(osname):
     """Turn PerSourcePenalties off in the guest's sshd_config, for the sshd of
     the next boot. False when the guest has the option and it did not work, or
     when the guest does not answer."""
+    return _run_last_step("sshd penalties", SSHD_PENALTIES_OFF, osname)
+
+
+def _drop_dhcpcd_leases(osname):
+    """Remove dhcpcd's leases from the guest. False when one stays or when the
+    guest does not answer."""
+    return _run_last_step("dhcpcd leases", DHCPCD_LEASES_GONE, osname)
+
+
+def _run_last_step(what, script, osname):
+    """Pipe script into the guest's sh and log its output. True when it exits
+    with 0; a guest that does not answer is asked three times."""
     for attempt in (1, 2, 3):
         if attempt > 1:
             time.sleep(20)  # longer than the penalties last, should they be why
-        r = _ssh_run(["ssh", "-o", "LogLevel=ERROR", osname, "sh"], input=SSHD_PENALTIES_OFF,
+        r = _ssh_run(["ssh", "-o", "LogLevel=ERROR", osname, "sh"], input=script,
                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        log("sshd penalties: rc=%d %s" % (
-            r.returncode, r.stdout.decode("utf-8", "replace").strip()))
+        log("%s: rc=%d %s" % (
+            what, r.returncode, r.stdout.decode("utf-8", "replace").strip()))
         if r.returncode not in (124, 255):  # these two: no answer from the guest
             return r.returncode == 0
     return False
@@ -5103,6 +5127,10 @@ def main(argv):
 
     if not telnet_transport and not _disable_sshd_penalties(osname):
         log("could not turn off the penalties of the guest's sshd; aborting")
+        return 1
+
+    if not telnet_transport and not _drop_dhcpcd_leases(osname):
+        log("could not remove the guest's dhcpcd leases; aborting")
         return 1
 
     # Show authorized_keys and assert it ends with a trailing newline -- here,
